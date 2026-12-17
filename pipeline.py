@@ -29,32 +29,52 @@ MCP_SERVER = "./mcp_server.py"
 
 
 # TODO 1 -- Define PipelineState
-# class PipelineState(TypedDict):
-#     requirement: str
-#     spec:        Spec | None
-#     final_code:  str
-raise NotImplementedError("TODO 1: Define PipelineState.")
+class PipelineState(TypedDict):
+    requirement: str
+    spec: Spec | None
+    final_code: str
 
 
 # TODO 2 -- pm_node
-async def pm_node(state: "PipelineState") -> dict:
+async def pm_node(state: PipelineState) -> dict:
     """Call run_pm_agent(state["requirement"]), return {"spec": spec}."""
-    raise NotImplementedError("TODO 2: Implement pm_node.")
+    print("[PM] Analysing requirement and generating Spec...")
+    spec = await run_pm_agent(state["requirement"])
+    print(f"[PM] Spec ready -> target='{spec.filename}', {len(spec.constraints)} constraint(s)")
+    return {"spec": spec}
 
 
 # TODO 3 -- coder_node
-async def coder_node(state: "PipelineState") -> dict:
+async def coder_node(state: PipelineState) -> dict:
     """Create Broker, run Coder + QA via asyncio.gather, return {"final_code": str}."""
-    raise NotImplementedError("TODO 3: Implement coder_node.")
+    broker = Broker()
+    final_code, _ = await asyncio.gather(
+        run_coder_agent(broker, MCP_SERVER),
+        run_qa_agent_a2a(broker, MCP_SERVER),
+    )
+    return {"final_code": final_code}
 
 
 # TODO 4 -- build_pipeline
 def build_pipeline():
     """Build and compile StateGraph: pm_node -> coder_node -> END."""
-    raise NotImplementedError("TODO 4: Implement build_pipeline.")
+    graph = StateGraph(PipelineState)
+    graph.add_node("pm", pm_node)
+    graph.add_node("coder", coder_node)
+    graph.set_entry_point("pm")
+    graph.add_edge("pm", "coder")
+    graph.add_edge("coder", END)
+    return graph.compile()
 
 
 # TODO 5 -- run_pipeline
-async def run_pipeline(requirement: str) -> "PipelineState":
+async def run_pipeline(requirement: str) -> PipelineState:
     """Invoke compiled pipeline with initial state, return final state."""
-    raise NotImplementedError("TODO 5: Implement run_pipeline.")
+    pipeline = build_pipeline()
+    return await pipeline.ainvoke(
+        {
+            "requirement": requirement,
+            "spec": None,
+            "final_code": "",
+        }
+    )

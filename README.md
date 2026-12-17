@@ -149,3 +149,117 @@ pytest --run-llm
 - [ ] Coder and QA receive the **same** `Broker` instance.
 - [ ] `run_pipeline` returns a state with `spec` and `final_code` populated.
 - [ ] `python main.py` completes end-to-end without errors.
+
+---
+
+## Three-Agent Architecture, Protocol Rationale & Rubric Evidence (C3.1–C3.6)
+
+### 1. Three-Agent Team Diagram
+
+```
+User Requirement
+      │
+      ▼
+┌──────────────────────────────────────────┐
+│  PM Agent (pm_agent.py -> pm_node)       │
+│  Produces structured Spec                │
+│  (goal, constraints, filename)           │
+└───────────────────┬──────────────────────┘
+                    │ LangGraph StateGraph
+                    ▼
+┌──────────────────────────────────────────┐
+│  Coder Agent (coder_agent.py)            │
+│  1. Generate initial fix                 │
+│  2. Self-Reflect & Revise BEFORE QA      │
+│  3. Write file to project_files/         │
+│  4. Apply fixes from QA feedback         │
+└───────────────────┬──────────────────────┘
+                    │
+         A2A Broker (a2a.py)
+   review_request ──┼──▶  ┌──────────────────────────────────────────┐
+                    │     │  QA Agent (agents/qa_agent.py)           │
+                    │     │  1. Read code via MCP stdio (read_file)  │
+                    │     │  2. Generate behavioral pytest tests     │
+   fix_instruction ─┼◀──  │  3. Execute pytest subprocess w/ timeout │
+      / approved    │     │  4. Parse failures -> IssueList / Report │
+                    │     └────────────────────┬─────────────────────┘
+                    │                          │ MCP stdio JSON-RPC
+                    │                          ▼
+                    │     ┌──────────────────────────────────────────┐
+                    └────▶│  Shared MCP Server (mcp_server.py)       │
+                          │  Tool: read_file (traversal protected)   │
+                          │  Resource: file://project/listing        │
+                          └──────────────────────────────────────────┘
+```
+
+### 2. Selected Protocols & Rationale
+
+- **MCP (Official Python `mcp` SDK over stdio — `mcp_server.py`):**
+  Used for the **agent-to-tool / file-system boundary**. Neither Coder nor QA imports the other's modules; QA reads target files strictly across a separate subprocess boundary via `read_file`, with path-traversal protection (`..`, absolute paths, and paths escaping `project_files/` rejected) and protocol invocation logs on `stderr`.
+- **A2A (In-process `Message` + `Broker` — `a2a.py`):**
+  Used for **peer-to-peer agent coordination** between Coder and QA. Every message enforces valid `sender`/`receiver` (`"coder"`, `"qa"`), valid `intent` (`"review_request"`, `"fix_instruction"`, `"approved"`), `sender != receiver`, and UUID4 `correlation_id` tracking so responses always match their triggering request.
+
+### 3. Configuration & Linked-List Demo
+
+- `QA_MAX_ITERATIONS`: Configurable environment variable controlling the maximum Coder ↔ QA revision iterations (defaults to `5`). If defects remain unresolved at the limit, QA emits a `STATUS: UNRESOLVED (NOT APPROVED)` final report without hiding failures.
+- `QA_TEST_TIMEOUT`: Subprocess execution timeout in seconds for generated `pytest` runs (defaults to `30`).
+- **Linked-List Demo (`project_files/linked_list.py`):** Demonstrates `LinkedList` (`append`, `delete`, `search`, `to_list`) verified by QA-generated behavioral `pytest` assertions across all four methods.
+
+### 4. Verification Commands
+
+```bash
+# Original Lab 3.4 mocked + live suites
+PYTHONPATH=. python -m pytest test_lab34.py
+PYTHONPATH=. python -m pytest test_lab34.py --run-llm
+
+# Full rubric verification suite (C3.1-C3.6 + Linked-List 4-method demo)
+PYTHONPATH=. python -m pytest test_rubric_verification.py
+
+# Persisted generated behavioral tests for word_counter.py and linked_list.py
+python -m pytest generated_tests/test_word_counter_qa.py generated_tests/test_linked_list_qa.py -o testpaths=.
+```
+
+### 5. Captured Verification Run Logs
+
+#### Live Three-Agent Pipeline (`python main.py`)
+
+```text
+[PM] Analysing requirement and generating Spec...
+[PM] Spec ready -> target='word_counter.py', 7 constraint(s)
+[Coder] Iteration 1/5: preparing code...
+[Coder][Self-Reflection] Critique: Potential issues: the regex does not count words containing internal hyphens or non-ASCII letters...
+[Coder] Sending review_request (correlation_id=44a1bbfa-8957-4b0f-a0d0-9ac2a3466222)
+[A2A Broker] coder -> qa intent=review_request correlation_id=44a1bbfa-8957-4b0f-a0d0-9ac2a3466222
+[MCP Server] call_tool: name='read_file', arguments={'path': 'word_counter.py'}
+[QA] Reviewing 'word_counter.py' via MCP + pytest subprocess (iteration 1/5, correlation_id=44a1bbfa-8957-4b0f-a0d0-9ac2a3466222)
+[QA] Running pytest subprocess (timeout=30s): python -m pytest generated_tests\test_word_counter_qa.py -v --tb=short -o testpaths=.
+[QA] All behavioral tests passed at iteration 1/5! Approved.
+[A2A Broker] qa -> coder intent=approved correlation_id=44a1bbfa-8957-4b0f-a0d0-9ac2a3466222
+[Coder] Code approved by QA on iteration 1/5!
+```
+
+#### Controlled Revision & Non-Converging Limit Logs (`test_rubric_verification.py`)
+
+```text
+[A2A Broker] coder -> qa intent=review_request correlation_id=b253ec94-17c8-4751-81f0-f403d31b5cf8
+[MCP Server] call_tool: name='read_file', arguments={'path': 'word_counter.py'}
+[QA] Found 3 failing test issue(s); sending 'fix_instruction'.
+[A2A Broker] qa -> coder intent=fix_instruction correlation_id=b253ec94-17c8-4751-81f0-f403d31b5cf8
+[Coder] Received 3 issue(s) from QA; revising...
+[Coder] Iteration 2/3: preparing code...
+[QA] All behavioral tests passed at iteration 2/3! Approved.
+
+# Forced non-converging run at QA_MAX_ITERATIONS=2:
+[QA] Iteration limit (2) reached with unresolved defects.
+=== FINAL QA REPORT: STATUS = UNRESOLVED (NOT APPROVED) ===
+Target file: word_counter.py
+Iterations executed: 2/2 (limit reached)
+```
+
+#### Verification Summary
+
+- `test_lab34.py --run-llm`: **21 passed** (0 failed)
+- `test_rubric_verification.py`: **10 passed** (0 failed)
+- `generated_tests/test_word_counter_qa.py` + `generated_tests/test_linked_list_qa.py`: **9 passed** (5 `word_counter` + 4 `linked_list`)
+
+
